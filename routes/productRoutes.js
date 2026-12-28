@@ -102,6 +102,16 @@ function deleteStoredImages(raw) {
     });
 }
 
+// Clone: make an independent copy of an uploaded file and return its new name.
+// Returns null if the source file does not exist.
+function copyUpload(dir, storedPath) {
+    const source = path.join(dir, path.basename(storedPath));
+    if (!fs.existsSync(source)) return null;
+    const newName = Date.now() + "-" + Math.round(Math.random() * 1e9) + path.extname(source);
+    fs.copyFileSync(source, path.join(dir, newName));
+    return newName;
+}
+
 // ============================================
 // PRODUCT CRUD OPERATIONS
 // ============================================
@@ -123,7 +133,8 @@ router.post(
                 warranty,
                 product_series,
                 specifications,
-                discount
+                discount,
+                copy_pdf
             } = req.body;
 
             if (!product_code) {
@@ -136,6 +147,8 @@ router.post(
             let pdfFile = "";
             if (req.files && req.files["product_details_pdf"]) {
                 pdfFile = req.files["product_details_pdf"][0].filename;
+            } else if (copy_pdf) {
+                pdfFile = copyUpload(pdfUploadDir, copy_pdf) || "";
             }
 
             let specsJson = null;
@@ -438,7 +451,8 @@ router.post(
                 stock,
                 category_id,
                 sub_category_id,
-                brand_name
+                brand_name,
+                copy_images
             } = req.body;
 
             console.log("Creating variant with data:", req.body, "files:", req.files ? req.files.length : 0);
@@ -450,17 +464,26 @@ router.post(
                 });
             }
 
-            // NEW: at least one image is mandatory for every variant.
-            if (!req.files || req.files.length === 0) {
+            // Store EVERY uploaded image (not just the first one) as a
+            // JSON-encoded array in image_url.
+            let uploadedImages = (req.files || []).map((f) => `/uploads/products/${f.filename}`);
+
+            // Clone: no new files, so copy the source variant's images
+            if (uploadedImages.length === 0) {
+                uploadedImages = parseStoredImages(copy_images)
+                    .map((img) => copyUpload(productUploadDir, img))
+                    .filter(Boolean)
+                    .map((name) => `/uploads/products/${name}`);
+            }
+
+            // At least one image is mandatory for every variant.
+            if (uploadedImages.length === 0) {
                 return res.status(400).json({
                     success: false,
                     error: "At least one image is required for the variant"
                 });
             }
 
-            // Store EVERY uploaded image (not just the first one) as a
-            // JSON-encoded array in image_url.
-            const uploadedImages = req.files.map((f) => `/uploads/products/${f.filename}`);
             const imageUrlValue = JSON.stringify(uploadedImages);
 
             const insertSql = `
@@ -556,7 +579,7 @@ router.put(
             }
             // else: no new files and keep_image !== 'false' -> leave existing images untouched
 
-            // NEW: a variant must never end up with zero images. If the resulting
+            // A variant must never end up with zero images. If the resulting
             // state has no image at all (e.g. images were removed and nothing new
             // was uploaded), reject the update instead of saving an imageless variant.
             const remainingImages = parseStoredImages(imageUrlValue);
