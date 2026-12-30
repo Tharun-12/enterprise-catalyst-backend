@@ -119,7 +119,9 @@ router.post("/quotations/generate-from-wishlist", async (req, res) => {
             let variantDetails = null;
             
             if (variants && variants.length > 0) {
-                variantImage = variants[0].image_url || null;
+                const raw = variants[0].image_url || null;
+                try { variantImage = JSON.parse(raw)[0] || null; }
+                catch { variantImage = raw; }
                 variantDetails = JSON.stringify(variants);
             }
 
