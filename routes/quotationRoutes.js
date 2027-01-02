@@ -4,6 +4,34 @@ const express = require("express");
 const router = express.Router();
 const db = require("../db");
 
+
+// Adds items to a quotation and works out its status from what was ordered
+const withItemsAndStatus = async (quotation) => {
+    const [items] = await db.execute(
+        `SELECT qi.*,
+                (SELECT COALESCE(SUM(oi.quantity), 0)
+                   FROM order_items oi
+                   JOIN orders o ON o.id = oi.order_id
+                  WHERE oi.quotation_item_id = qi.id
+                    AND o.quotation_id = qi.quotation_id
+                    AND COALESCE(o.status, '') <> 'Cancelled') AS ordered_qty
+           FROM quotation_items qi
+          WHERE qi.quotation_id = ?
+          ORDER BY qi.id ASC`,
+        [quotation.id]
+    );
+
+    const hasOrdered = items.some(i => Number(i.ordered_qty) > 0);
+    const allOrdered = items.every(i => Number(i.ordered_qty) >= i.quantity);
+
+    let status = quotation.status;
+    if (status !== "Rejected" && hasOrdered) {
+        status = allOrdered ? "Fully Ordered" : "Partially Ordered";
+    }
+
+    return { ...quotation, status, details: items };
+};
+
 // =======================================================
 // Generate Quotation From Wishlist
 // POST /api/quotations/generate-from-wishlist
@@ -115,14 +143,24 @@ router.post("/quotations/generate-from-wishlist", async (req, res) => {
                 [item.product_id]
             );
 
+            // Use only the variant the user ticked
+            const variantId = item.variant_id ?? null;
+            const variant = variantId
+                ? variants.find(v => v.id === Number(variantId))
+                : variants[0];
+
+            if (variantId && !variant) {
+                throw new Error(`Selected variant not found for ${item.product_name}`);
+            }
+
             let variantImage = null;
             let variantDetails = null;
-            
-            if (variants && variants.length > 0) {
-                const raw = variants[0].image_url || null;
+
+            if (variant) {
+                const raw = variant.image_url || null;
                 try { variantImage = JSON.parse(raw)[0] || null; }
                 catch { variantImage = raw; }
-                variantDetails = JSON.stringify(variants);
+                variantDetails = JSON.stringify([variant]);
             }
 
             await connection.execute(
@@ -169,10 +207,10 @@ router.post("/quotations/generate-from-wishlist", async (req, res) => {
             grandTotal += finalPrice * quantity;
             totalItems += quantity;
 
-            // Remove from wishlist
+            // Remove only the quoted variant from the wishlist
             await connection.execute(
-                "DELETE FROM wishlist WHERE user_id=? AND product_id=?",
-                [user_id, item.product_id]
+                "DELETE FROM wishlist WHERE user_id=? AND product_id=? AND variant_id <=> ?",
+                [user_id, item.product_id, variantId]
             );
         }
 
@@ -347,9 +385,9 @@ router.post("/quotations/single", async (req, res) => {
         let finalVariantImage = variant_image || null;
         let finalVariantDetails = variant_details || null;
         
-        if (!finalVariantImage && productVariants && productVariants.length > 0) {
+        if (!finalVariantImage && !finalVariantDetails && productVariants && productVariants.length > 0) {
             finalVariantImage = productVariants[0].image_url || null;
-            finalVariantDetails = JSON.stringify(productVariants);
+            finalVariantDetails = JSON.stringify([productVariants[0]]);
         }
 
         // Generate quotation number
@@ -429,10 +467,15 @@ router.post("/quotations/single", async (req, res) => {
             ]
         );
 
-        // Remove the product from wishlist after generating quotation
+        // Which variant was quoted
+        let quotedVariantId = null;
+        try { quotedVariantId = JSON.parse(finalVariantDetails)?.[0]?.id ?? null; }
+        catch { quotedVariantId = null; }
+
+        // Remove only the quoted variant from the wishlist
         await connection.execute(
-            "DELETE FROM wishlist WHERE user_id=? AND product_id=?",
-            [user_id, product_id]
+            "DELETE FROM wishlist WHERE user_id=? AND product_id=? AND variant_id <=> ?",
+            [user_id, product_id, quotedVariantId]
         );
 
         await connection.commit();
@@ -466,40 +509,12 @@ router.post("/quotations/single", async (req, res) => {
 // =======================================================
 router.get("/quotations", async (req, res) => {
     try {
-        const [quotations] = await db.execute(`
-            SELECT *
-            FROM quotations
-            ORDER BY id DESC
-        `);
-
-        // Fetch items for each quotation
-        const quotationsWithDetails = await Promise.all(
-            quotations.map(async (quotation) => {
-                const [items] = await db.execute(
-                    `SELECT *
-                     FROM quotation_items
-                     WHERE quotation_id = ?
-                     ORDER BY id ASC`,
-                    [quotation.id]
-                );
-                return {
-                    ...quotation,
-                    details: items
-                };
-            })
-        );
-
-        res.json({
-            success: true,
-            data: quotationsWithDetails
-        });
-
+        const [quotations] = await db.execute("SELECT * FROM quotations ORDER BY id DESC");
+        const data = await Promise.all(quotations.map(withItemsAndStatus));
+        res.json({ success: true, data });
     } catch (err) {
         console.error('Error fetching quotations:', err);
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
+        res.status(500).json({ success: false, message: err.message });
     }
 });
 
@@ -551,60 +566,45 @@ router.get("/quotations/:id", async (req, res) => {
 // =======================================================
 router.get("/quotations/user/:userId", async (req, res) => {
     try {
-        const { userId } = req.params;
-
         const [quotations] = await db.execute(
-            `SELECT *
-             FROM quotations
-             WHERE user_id = ?
-             ORDER BY id DESC`,
-            [userId]
+            "SELECT * FROM quotations WHERE user_id = ? ORDER BY id DESC",
+            [req.params.userId]
         );
-
-        // Fetch items for each quotation
-        const quotationsWithDetails = await Promise.all(
-            quotations.map(async (quotation) => {
-                const [items] = await db.execute(
-                    `SELECT *
-                     FROM quotation_items
-                     WHERE quotation_id = ?
-                     ORDER BY id ASC`,
-                    [quotation.id]
-                );
-                return {
-                    ...quotation,
-                    details: items
-                };
-            })
-        );
-
-        res.json({
-            success: true,
-            data: quotationsWithDetails
-        });
-
+        const data = await Promise.all(quotations.map(withItemsAndStatus));
+        res.json({ success: true, data });
     } catch (err) {
         console.error('Error fetching user quotations:', err);
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
+        res.status(500).json({ success: false, message: err.message });
     }
 });
+
 
 // =======================================================
 // Update Status
 // PUT /api/quotations/:id/status
 // =======================================================
+
 router.put("/quotations/:id/status", async (req, res) => {
     try {
         const { id } = req.params;
         const { status } = req.body;
 
-        if (!["Pending", "Approved", "Rejected"].includes(status)) {
-            return res.status(400).json({
+        if (!["Pending", "Contacted", "Rejected"].includes(status)) {
+            return res.status(400).json({ success: false, message: "Invalid status." });
+        }
+
+        const [[ordered]] = await db.execute(
+            `SELECT COUNT(*) AS total
+               FROM order_items oi
+               JOIN orders o ON o.id = oi.order_id
+              WHERE o.quotation_id = ? AND COALESCE(o.status, '') <> 'Cancelled'`,
+            [id]
+        );
+
+        if (Number(ordered.total) > 0) {
+            return res.status(409).json({
                 success: false,
-                message: "Invalid status."
+                message: "An order is already placed, so the status can't be changed."
             });
         }
 
@@ -614,23 +614,13 @@ router.put("/quotations/:id/status", async (req, res) => {
         );
 
         if (result.affectedRows === 0) {
-            return res.status(404).json({
-                success: false,
-                message: "Quotation not found."
-            });
+            return res.status(404).json({ success: false, message: "Quotation not found." });
         }
 
-        res.json({
-            success: true,
-            message: "Quotation status updated."
-        });
-
+        res.json({ success: true, message: "Quotation status updated." });
     } catch (err) {
         console.error('Error updating quotation status:', err);
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
+        res.status(500).json({ success: false, message: err.message });
     }
 });
 

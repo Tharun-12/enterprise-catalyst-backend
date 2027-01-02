@@ -82,13 +82,19 @@ router.post('/', async (req, res) => {
     for (const i of items) {
       const row = rows.find(r => r.id === i.quotationItemId);
       if (!row) return await fail(400, 'A selected product is not in this quotation');
-      if ((ordered[row.id] || 0) >= row.quantity) {
-        return await fail(409, `${row.product_name} is already ordered`);
+
+      const remaining = row.quantity - (ordered[row.id] || 0);
+      if (remaining <= 0) {
+        return await fail(409, `${row.product_name} is already fully ordered`);
       }
+      if (i.quantity > remaining) {
+        return await fail(409, `Only ${remaining} left to order for ${row.product_name}`);
+      }
+
       const price = Math.round(i.price * 100) / 100;
       lines.push({ row, quantity: i.quantity, price, subtotal: Math.round(price * i.quantity * 100) / 100 });
     }
-    const total = lines.reduce((s, l) => s + l.subtotal, 0);
+    const total = Math.round(lines.reduce((s, l) => s + l.subtotal, 0) * 100) / 100;
 
     const [order] = await conn.query('INSERT INTO orders SET ?', {
       quotation_id: q.id,

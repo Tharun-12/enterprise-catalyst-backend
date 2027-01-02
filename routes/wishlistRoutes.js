@@ -8,65 +8,42 @@ const db = require("../db");
 router.post("/wishlist", async (req, res) => {
     try {
         const { user_id, product_id, variant_id } = req.body;
+        const variantId = variant_id || null;
 
         if (!user_id || !product_id) {
-            return res.status(400).json({
-                success: false,
-                message: "user_id and product_id are required."
-            });
+            return res.status(400).json({ success: false, message: "user_id and product_id are required." });
         }
 
-        // Check if product exists
         const [productCheck] = await db.execute(
-            "SELECT * FROM products WHERE id = ?",
+            "SELECT id FROM products WHERE id = ?",
             [product_id]
         );
-
         if (productCheck.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: "Product not found."
-            });
+            return res.status(404).json({ success: false, message: "Product not found." });
         }
 
-        // If variant_id is provided, check if it exists
-        if (variant_id) {
+        if (variantId) {
             const [variantCheck] = await db.execute(
-                "SELECT * FROM product_variants WHERE id = ? AND product_id = ?",
-                [variant_id, product_id]
+                "SELECT id FROM product_variants WHERE id = ? AND product_id = ?",
+                [variantId, product_id]
             );
             if (variantCheck.length === 0) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Variant not found for this product."
-                });
+                return res.status(404).json({ success: false, message: "Variant not found for this product." });
             }
         }
 
-        // Check if product already exists in wishlist (with same variant)
-        let query = "SELECT * FROM wishlist WHERE user_id=? AND product_id=?";
-        let params = [user_id, product_id];
-        
-        if (variant_id) {
-            query += " AND (variant_id = ? OR variant_id IS NULL)";
-            params.push(variant_id);
-        } else {
-            query += " AND variant_id IS NULL";
-        }
-
-        const [exists] = await db.execute(query, params);
-
+        // <=> matches the exact variant, including NULL with NULL
+        const [exists] = await db.execute(
+            "SELECT id FROM wishlist WHERE user_id = ? AND product_id = ? AND variant_id <=> ?",
+            [user_id, product_id, variantId]
+        );
         if (exists.length > 0) {
-            return res.status(409).json({
-                success: false,
-                message: "Product already exists in wishlist."
-            });
+            return res.status(409).json({ success: false, message: "This variant is already in your wishlist." });
         }
 
-        // Insert into wishlist with variant_id
         const [result] = await db.execute(
-            "INSERT INTO wishlist(user_id, product_id, variant_id) VALUES(?, ?, ?)",
-            [user_id, product_id, variant_id || null]
+            "INSERT INTO wishlist (user_id, product_id, variant_id) VALUES (?, ?, ?)",
+            [user_id, product_id, variantId]
         );
 
         res.status(201).json({
@@ -74,13 +51,9 @@ router.post("/wishlist", async (req, res) => {
             message: "Product added to wishlist.",
             wishlistId: result.insertId
         });
-
     } catch (err) {
         console.error(err);
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
+        res.status(500).json({ success: false, message: err.message });
     }
 });
 
